@@ -1,4 +1,4 @@
-# arm_handover/launch/xarm_zed_handover.launch.py
+# arm_handover/launch/fixed_handover.launch.py
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
@@ -18,7 +18,7 @@ def generate_launch_description():
 
     # ===== 机械臂 handover 节点（固定交接点版本） =====
     handover_node = Node(
-        package='xarm_zed_handover',
+        package='fixed_handover',
         executable='handover_node',
         name='handover_node',
         output='screen',

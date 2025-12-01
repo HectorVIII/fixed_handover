@@ -2,7 +2,7 @@ from setuptools import find_packages, setup
 import os
 from glob import glob
 
-package_name = 'xarm_zed_handover'
+package_name = 'fixed_handover'
 
 setup(
     name=package_name,
@@ -27,8 +27,8 @@ setup(
     },
     entry_points={
         'console_scripts': [
-        	'handover_node = xarm_zed_handover.handover_node:main',
-        	'handover_gui = xarm_zed_handover.handover_gui_node:main'
+        	'handover_node = fixed_handover.handover_node:main',
+        	'handover_gui = fixed_handover.handover_gui_node:main'
         ],
     },
 )
