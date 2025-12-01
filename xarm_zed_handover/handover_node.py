@@ -1,31 +1,41 @@
-# xarm_zed_handover/handover_node.py
-
 import time
 import threading
 
 import rclpy
 from rclpy.node import Node
-from geometry_msgs.msg import PointStamped
 from std_srvs.srv import Trigger
 from xarm.wrapper import XArmAPI
 
 from .config import (
     ROBOT_IP,
     GRIPPER_SPEED,
-    P0, P1,
-    APPROACH_Z_UP, SAFE_Z_MAX,
-    CLOSE_APPROACH_SPEED, CLOSE_APPROACH_ACC,
-    P2_ORI,
+    P0, P1, P2,
+    SAFE_Z_MAX,
+    APPROACH_Z_UP,
+    CLOSE_APPROACH_SPEED,
+    CLOSE_APPROACH_ACC,
+    FT_FORCE_RELEASE_N,
+    CHECK_PERIOD,
+    DEBOUNCE_COUNT,
+    ALLOW_TRIGGER_AFTER,
 )
 from .arm_utils import recover, move, gripper_open, gripper_close
 from .pull_release import detect_pull_then_release
 
 
 class HandoverNode(Node):
+    """
+    简化版 handover 节点：
+    - 不再使用 ZED 计算 P2
+    - 直接使用 config.py 中的固定 P2 作为 handover 点
+    - 通过 /start_handover 触发一轮：
+        P0 -> P1 抓工具 -> P0 -> P2_UP -> P2 -> 拉扯释放 -> 抬高 -> 回 P0
+    """
+
     def __init__(self):
         super().__init__('handover_node')
 
-        # ==== 连接机械臂 ====
+        # ---- 连接机械臂 ----
         self.declare_parameter('robot_ip', ROBOT_IP)
         robot_ip = self.get_parameter('robot_ip').get_parameter_value().string_value
 
@@ -38,29 +48,20 @@ class HandoverNode(Node):
         self.arm.set_gripper_mode(0)
         self.arm.set_gripper_speed(GRIPPER_SPEED)
 
-        # ==== 状态机相关 ====
-        self.state = "IDLE"   # IDLE / PREPARE / WAIT_HAND / EXECUTING / DONE
+        # ---- 状态机 ----
+        self.state = "IDLE"   # IDLE / RUNNING
         self.busy = False
-        self.P2 = None
-        self.P2_UP = None
 
-        # ==== 订阅左手点 ====
-        self.declare_parameter('left_hand_topic', '/left_hand/point')
-        topic = self.get_parameter('left_hand_topic').get_parameter_value().string_value
+        # 从固定 P2 生成 P2_UP
+        self.P2 = P2
+        self.P2_UP = dict(**P2)
+        self.P2_UP["z"] = min(P2["z"] + APPROACH_Z_UP, SAFE_Z_MAX)
 
-        self.left_hand_sub = self.create_subscription(
-            PointStamped,
-            topic,
-            self.left_hand_callback,
-            10
-        )
-        self.get_logger().info(f'Subscribing left hand from topic: {topic}')
-
-        # ==== 创建 /start_handover Service ====
+        # ---- 创建 /start_handover Service ----
         self.srv = self.create_service(Trigger, 'start_handover', self.start_handover_cb)
-        self.get_logger().info('Service /start_handover ready. State = IDLE.')
+        self.get_logger().info('Service /start_handover ready. State = IDLE. (Using fixed P2 from config.py)')
 
-    # --------- Service 回调：触发一轮 handover ---------
+    # ===================== Service 回调 =====================
     def start_handover_cb(self, request, response):
         if self.busy:
             response.success = False
@@ -70,59 +71,67 @@ class HandoverNode(Node):
 
         self.get_logger().info('Received /start_handover request, starting handover thread...')
         self.busy = True
-        self.P2 = None
-        self.P2_UP = None
+        self.state = 'RUNNING'
 
-        # 新开线程跑完整流程，避免阻塞 ROS 回调线程
-        t = threading.Thread(target=self.run_handover_fsm, daemon=True)
+        # 用线程执行完整流程，避免阻塞 ROS 回调
+        t = threading.Thread(target=self.run_handover_once, daemon=True)
         t.start()
 
         response.success = True
-        response.message = 'Handover started.'
+        response.message = 'Handover started (fixed P2).'
         return response
 
-    # --------- 主流程状态机：一轮 handover ---------
-    def run_handover_fsm(self):
+    # ===================== 一轮 handover 主流程 =====================
+    def run_handover_once(self):
         try:
-            # 1) 准备工具
-            self.state = 'PREPARE'
+            # 1) 准备工具：P0 -> P1 -> P0
             self.prepare_tool()
 
-            # 2) 等待稳定左手点
-            self.state = 'WAIT_HAND'
-            self.get_logger().info('Waiting for stable left hand point...')
+            # 2) 走到 P2_UP
+            self.get_logger().info(f'Execute: Move to P2_UP = {self.P2_UP}')
+            move(self.arm, self.P2_UP)
 
-            wait_start = time.time()
-            while rclpy.ok() and self.P2 is None:
-                time.sleep(0.05)
-                # 可选：超时保护
-                if time.time() - wait_start > 60.0:  # 超过 60s 还没等到就退出
-                    self.get_logger().warn('Timeout waiting for left hand point, aborting handover.')
-                    return
+            # 3) 走到 P2（接近）
+            self.get_logger().info(f'Execute: Move to P2 = {self.P2}')
+            move(self.arm, self.P2, speed=CLOSE_APPROACH_SPEED, acc=CLOSE_APPROACH_ACC)
 
-            if self.P2 is None:
-                self.get_logger().warn('Handover aborted: P2 is None.')
-                return
+            # 4) 拉扯检测 + 释放
+            self.get_logger().info('Execute: Waiting for pull trigger (FT)...')
+            if detect_pull_then_release(self.arm):
+                self.get_logger().info('Pull detected, gripper opened.')
+                try:
+                    self.arm.ft_sensor_enable(False)
+                except Exception as e:
+                    self.get_logger().warn(f'Failed to disable FT sensor: {e}')
 
-            # 3) 执行 handover 运动 + FT 检测
-            self.state = 'EXECUTING'
-            self.execute_handover()
+                time.sleep(0.2)
+                recover(self.arm)
 
-            self.state = 'DONE'
-            self.get_logger().info('Handover finished. State = DONE.')
+                # 5) 抬高
+                self.get_logger().info('Execute: Lift from P2 to P2_UP')
+                ret = move(self.arm, self.P2_UP, speed=160, acc=5000)
+                if ret != 0:
+                    self.get_logger().warn(f'Lift failed (code={ret}), fallback relative lift.')
+                    self._fallback_lift()
+
+                # 6) 回 P0
+                self.get_logger().info('Execute: Return to P0')
+                ret = move(self.arm, P0)
+                if ret != 0:
+                    self.get_logger().warn(f'Return to P0 failed (code={ret}), fallback via lift.')
+                    self._fallback_return_to_P0()
+
+            self.get_logger().info('Handover finished (fixed P2).')
 
         except Exception as e:
             self.get_logger().error(f'Handover error: {e}')
 
         finally:
-            # 无论成功/失败，都回到 IDLE，允许下一轮
             self.state = 'IDLE'
             self.busy = False
-            self.P2 = None
-            self.P2_UP = None
             self.get_logger().info('State back to IDLE, ready for another /start_handover.')
 
-    # --------- 抓取工具：P0 -> P1 -> P0 ---------
+    # ===================== 工具准备 =====================
     def prepare_tool(self):
         arm = self.arm
         self.get_logger().info('Prepare: Move to P0')
@@ -137,88 +146,37 @@ class HandoverNode(Node):
         self.get_logger().info('Prepare: Close gripper')
         gripper_close(arm)
 
-        self.get_logger().info('Prepare: Back to P0')
+        self.get_logger().info('Prepare: Back to P0 with tool')
         move(arm, P0)
 
-    # --------- 左手话题回调：只在 WAIT_HAND 状态使用 ---------
-    def left_hand_callback(self, msg: PointStamped):
-        if self.state != "WAIT_HAND":
-            return
-        if self.P2 is not None:
-            # 已经有一个点了，本轮不再覆盖
-            return
-
-        x = msg.point.x  # m
-        y = msg.point.y
-        z = msg.point.z
-
-        self.get_logger().info(
-            f"Received left hand point (base_link): x={x:.3f}, y={y:.3f}, z={z:.3f} (m)"
-        )
-
-        # 转成 mm，兼容你原来的配置
-        x_mm, y_mm, z_mm = 1000.0 * x, 1000.0 * y, 1000.0 * z
-
-        self.P2 = dict(x=x_mm, y=y_mm, z=z_mm, **P2_ORI)
-        self.P2_UP = dict(**self.P2)
-        self.P2_UP["z"] = min(self.P2["z"] + APPROACH_Z_UP, SAFE_Z_MAX)
-
-        self.get_logger().info(f"Computed P2 (mm): {self.P2}")
-        # 状态不用在这里改，run_handover_fsm 会看到 P2 != None 然后继续执行
-
-    # --------- 执行 P2 handover + FT 检测 ---------
-    def execute_handover(self):
+    # ===================== fallback 几个小函数 =====================
+    def _fallback_lift(self):
         arm = self.arm
-
-        self.get_logger().info('Execute: Move to P2_UP')
-        move(arm, self.P2_UP)
-
-        self.get_logger().info('Execute: Move to P2 (close approach)')
-        move(arm, self.P2, speed=CLOSE_APPROACH_SPEED, acc=CLOSE_APPROACH_ACC)
-
-        self.get_logger().info('Execute: Waiting for pull trigger (FT)...')
-        if detect_pull_then_release(arm):
-            self.get_logger().info('Pull detected, gripper opened.')
-            try:
-                arm.ft_sensor_enable(False)
-            except Exception as e:
-                self.get_logger().warn(f'Failed to disable FT sensor: {e}')
-
-            time.sleep(0.2)
+        code, cur = arm.get_position(is_radian=False)
+        if code == 0 and cur:
+            x, y, z, r, p, yaw = cur[:6]
+            z2 = min(z + 60, SAFE_Z_MAX)
+            arm.set_position(
+                x=x, y=y, z=z2, roll=r, pitch=p, yaw=yaw,
+                speed=120, mvacc=4000, wait=True
+            )
             recover(arm)
+            move(arm, self.P2_UP, speed=160, acc=5000)
 
-            # 抬起
-            self.get_logger().info('Execute: Lift up from P2 to P2_UP')
-            ret = move(arm, self.P2_UP, speed=160, acc=5000)
-            if ret != 0:
-                self.get_logger().warn(f'Lift failed (code={ret}), fallback relative lift')
-                code, cur = arm.get_position(is_radian=False)
-                if code == 0 and cur:
-                    x, y, z, r, p, yaw = cur[:6]
-                    z2 = min(z + 60, SAFE_Z_MAX)
-                    arm.set_position(
-                        x=x, y=y, z=z2, roll=r, pitch=p, yaw=yaw,
-                        speed=120, mvacc=4000, wait=True
-                    )
-                    recover(arm)
-                    move(arm, self.P2_UP, speed=160, acc=5000)
+    def _fallback_return_to_P0(self):
+        arm = self.arm
+        code, cur = arm.get_position(is_radian=False)
+        if code == 0 and cur:
+            x, y, z, r, p, yaw = cur[:6]
+            z2 = min(z + 80, SAFE_Z_MAX)
+            arm.set_position(
+                x=x, y=y, z=z2, roll=r, pitch=p, yaw=yaw,
+                speed=120, mvacc=4000, wait=True
+            )
+            recover(arm)
+            move(arm, P0)
 
-            # 回 P0
-            self.get_logger().info('Execute: Go back to P0')
-            ret = move(arm, P0)
-            if ret != 0:
-                self.get_logger().warn(f'Return to P0 failed (code={ret}), fallback via lift')
-                code, cur = arm.get_position(is_radian=False)
-                if code == 0 and cur:
-                    x, y, z, r, p, yaw = cur[:6]
-                    z2 = min(z + 80, SAFE_Z_MAX)
-                    arm.set_position(
-                        x=x, y=y, z=z2, roll=r, pitch=p, yaw=yaw,
-                        speed=120, mvacc=4000, wait=True
-                    )
-                    recover(arm)
-                    move(arm, P0)
-
+    # ===================== 清理 =====================
     def destroy_node(self):
         if self.arm:
             try:
