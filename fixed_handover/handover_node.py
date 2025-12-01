@@ -11,13 +11,8 @@ from .config import (
     GRIPPER_SPEED,
     P0, P1, P2,
     SAFE_Z_MAX,
-    APPROACH_Z_UP,
     CLOSE_APPROACH_SPEED,
     CLOSE_APPROACH_ACC,
-    FT_FORCE_RELEASE_N,
-    CHECK_PERIOD,
-    DEBOUNCE_COUNT,
-    ALLOW_TRIGGER_AFTER,
 )
 from .arm_utils import recover, move, gripper_open, gripper_close
 from .pull_release import detect_pull_then_release
@@ -27,9 +22,10 @@ class HandoverNode(Node):
     """
     简化版 handover 节点：
     - 不再使用 ZED 计算 P2
+    - 不再使用 P2_UP
     - 直接使用 config.py 中的固定 P2 作为 handover 点
     - 通过 /start_handover 触发一轮：
-        P0 -> P1 抓工具 -> P0 -> P2_UP -> P2 -> 拉扯释放 -> 抬高 -> 回 P0
+        P0 -> P1 抓工具 -> P0 -> P2 -> 拉扯释放 -> 抬高 -> 回 P0
     """
 
     def __init__(self):
@@ -52,10 +48,9 @@ class HandoverNode(Node):
         self.state = "IDLE"   # IDLE / RUNNING
         self.busy = False
 
-        # 从固定 P2 生成 P2_UP
-        self.P2 = P2
-        self.P2_UP = dict(**P2)
-        self.P2_UP["z"] = min(P2["z"] + APPROACH_Z_UP, SAFE_Z_MAX)
+        # 固定 P2（做一份拷贝，避免后续修改影响 config 里的原始 dict）
+        self.P2 = dict(P2)
+        self.get_logger().info(f'Fixed P2 (handover pose) = {self.P2}')
 
         # ---- 创建 /start_handover Service ----
         self.srv = self.create_service(Trigger, 'start_handover', self.start_handover_cb)
@@ -87,15 +82,11 @@ class HandoverNode(Node):
             # 1) 准备工具：P0 -> P1 -> P0
             self.prepare_tool()
 
-            # 2) 走到 P2_UP
-            self.get_logger().info(f'Execute: Move to P2_UP = {self.P2_UP}')
-            move(self.arm, self.P2_UP)
-
-            # 3) 走到 P2（接近）
+            # 2) 直接走到 P2（接近点）
             self.get_logger().info(f'Execute: Move to P2 = {self.P2}')
             move(self.arm, self.P2, speed=CLOSE_APPROACH_SPEED, acc=CLOSE_APPROACH_ACC)
 
-            # 4) 拉扯检测 + 释放
+            # 3) 拉扯检测 + 释放
             self.get_logger().info('Execute: Waiting for pull trigger (FT)...')
             if detect_pull_then_release(self.arm):
                 self.get_logger().info('Pull detected, gripper opened.')
@@ -107,14 +98,11 @@ class HandoverNode(Node):
                 time.sleep(0.2)
                 recover(self.arm)
 
-                # 5) 抬高
-                self.get_logger().info('Execute: Lift from P2 to P2_UP')
-                ret = move(self.arm, self.P2_UP, speed=160, acc=5000)
-                if ret != 0:
-                    self.get_logger().warn(f'Lift failed (code={ret}), fallback relative lift.')
-                    self._fallback_lift()
+                # 4) 抬高一点（相对当前姿态）
+                self.get_logger().info('Execute: Lift up from current pose (relative)')
+                self._fallback_lift()
 
-                # 6) 回 P0
+                # 5) 回 P0
                 self.get_logger().info('Execute: Return to P0')
                 ret = move(self.arm, P0)
                 if ret != 0:
@@ -151,6 +139,7 @@ class HandoverNode(Node):
 
     # ===================== fallback 几个小函数 =====================
     def _fallback_lift(self):
+        """在当前位置基础上抬高一点，避免碰撞。"""
         arm = self.arm
         code, cur = arm.get_position(is_radian=False)
         if code == 0 and cur:
@@ -161,7 +150,6 @@ class HandoverNode(Node):
                 speed=120, mvacc=4000, wait=True
             )
             recover(arm)
-            move(arm, self.P2_UP, speed=160, acc=5000)
 
     def _fallback_return_to_P0(self):
         arm = self.arm
